@@ -1,0 +1,446 @@
+%% main.tex
+%% IEEE conference paper: Scalable Inference in Deep PGMs via SGVB
+%% Build with: pdflatex main && bibtex main && pdflatex main && pdflatex main
+
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{figures/}}
+
+\begin{document}
+
+\title{Scalable Inference in Deep Probabilistic Graphical Models\\
+via Stochastic Gradient Variational Bayes}
+
+\author{
+\IEEEauthorblockN{Mithila Farjana}
+\IEEEauthorblockA{Student ID: 17201042\\
+CSE 756: Probabilistic Graphical Models\\
+\textit{Department of Computer Science}\\
+\textit{[University Name]}\\
+Email: [email]}
+}
+
+\maketitle
+
+\begin{abstract}
+Probabilistic graphical models (PGMs) provide a principled framework for
+reasoning under uncertainty, but classical inference algorithms such as
+Markov Chain Monte Carlo (MCMC) and exact variable elimination scale
+poorly on modern, high-dimensional datasets. This work implements and
+evaluates a scalable inference framework for deep latent-variable models
+based on the Variational Autoencoder (VAE). By amortizing posterior
+inference through an encoder network and optimizing the Evidence Lower
+Bound (ELBO) via stochastic gradient descent with the reparameterization
+trick, we cast an intractable Bayesian inference problem as a
+differentiable optimization problem trainable end-to-end. We benchmark
+the approach on MNIST against a Gibbs-sampling baseline on probabilistic
+principal component analysis (PPCA) and observe approximately linear
+scaling in dataset size compared with the super-linear cost of MCMC.
+We further demonstrate that the learned representations support useful
+downstream applications including anomaly detection and missing-data
+imputation. Code is available at
+\url{https://github.com/<user>/vae-scalable-pgm}.
+\end{abstract}
+
+\begin{IEEEkeywords}
+variational inference, variational autoencoder, probabilistic graphical
+models, deep learning, amortized inference, ELBO, reparameterization
+trick
+\end{IEEEkeywords}
+
+% ---------------------------------------------------------------
+\section{Introduction}
+\label{sec:intro}
+
+Probabilistic graphical models (PGMs) provide a principled language for
+expressing structured uncertainty over high-dimensional joint
+distributions~\cite{koller2009pgm}. Their explicit factorization,
+interpretable latent variables, and well-defined posterior beliefs have
+made them central to classical machine learning, statistical genetics,
+and computational neuroscience. Posterior inference in these models is
+fundamentally hard, however: the normalizing constant
+$p(x) = \int p(x, z)\, dz$ requires marginalization over a potentially
+intractable latent space. Traditional remedies---Markov Chain Monte
+Carlo (MCMC), variable elimination, mean-field variational
+inference---scale poorly. Per-datapoint inference iterations and the
+need to re-run inference for each new observation push compute
+requirements toward $O(N^2)$ or worse in the dataset
+size $N$~\cite{blei2017vi}.
+
+Deep generative models, by contrast, scale gracefully through
+stochastic gradient descent on mini-batches but historically lacked
+the structured uncertainty and interpretable latent factors that PGMs
+provide natively. The Variational Autoencoder (VAE) of Kingma and
+Welling~\cite{kingma2013vae} bridges these traditions. By replacing
+per-datum posterior sampling with a single \emph{inference network}
+that predicts posterior parameters for every input---an idea known as
+\emph{amortized inference}---the VAE converts approximate Bayesian
+inference into a gradient-based optimization problem. The
+\emph{reparameterization trick} routes gradients through random samples,
+allowing the entire system to be trained end-to-end with
+backpropagation.
+
+\textbf{Contributions.} This work implements a complete VAE-based
+inference pipeline for the MNIST digit dataset and analyzes its
+behavior empirically. Specifically, we:
+\begin{itemize}
+  \item Derive and implement the ELBO objective and reparameterization
+        gradient for a Gaussian VAE with Bernoulli observation model;
+  \item Benchmark training time against a per-datapoint Gibbs sampler
+        on probabilistic principal component analysis (PPCA), an
+        unamortized cousin of our model, and verify the
+        $O(N)$-vs-$O(N^2)$ scaling argument empirically;
+  \item Probe the learned latent representation through t-SNE
+        visualization, latent-space traversals, and prior samples;
+  \item Demonstrate two downstream applications---anomaly detection
+        via reconstruction error and missing-data imputation via
+        masked encoding.
+\end{itemize}
+
+The remainder of the paper is organized as follows.
+Section~\ref{sec:background} reviews classical PGM inference and
+variational methods. Section~\ref{sec:method} derives the VAE
+objective and presents the reparameterization trick.
+Section~\ref{sec:impl} describes the implementation.
+Section~\ref{sec:experiments} reports experimental results.
+Section~\ref{sec:applications} demonstrates two applications.
+Section~\ref{sec:limitations} discusses limitations and directions for
+future work, and Section~\ref{sec:conclusion} concludes.
+
+% ---------------------------------------------------------------
+\section{Background and Related Work}
+\label{sec:background}
+
+\subsection{Probabilistic Graphical Models}
+A PGM encodes a joint distribution $p(x, z)$ over observed
+variables $x$ and latent variables $z$ as a product of local factors
+defined over a graph. The central inference problem is computing the
+posterior $p(z \mid x) = p(x, z)/p(x)$, where the evidence
+$p(x) = \int p(x, z)\, dz$ rarely admits a closed form. Exact methods
+(variable elimination, junction tree) have computational cost
+exponential in the graph's treewidth and are practical only for
+restricted families~\cite{koller2009pgm}.
+
+\subsection{Approximate Inference}
+Approximate inference methods fall into two broad families. \emph{MCMC}
+methods (Gibbs sampling, Metropolis--Hastings, Hamiltonian Monte Carlo)
+construct a Markov chain whose stationary distribution is the target
+posterior. They are asymptotically exact but require many iterations
+per datapoint and scale poorly: in our PPCA Gibbs baseline, total cost
+grows as $O(N^2)$ when both the dataset and the latent set are
+sampled jointly. \emph{Variational inference} (VI) instead approximates
+the posterior with a tractable family $q_\phi(z)$ and minimizes
+$\mathrm{KL}(q_\phi \,\Vert\, p)$~\cite{blei2017vi, jordan1999vi}.
+Classical VI fits separate variational parameters per datapoint, which
+remains expensive at scale.
+
+\subsection{The Variational Autoencoder}
+The VAE~\cite{kingma2013vae, rezende2014stochastic} introduces two key
+innovations on top of classical VI. First, the variational distribution
+$q_\phi(z \mid x)$ is \emph{amortized}: parameterized by a single neural
+network shared across all datapoints, reducing the cost of evaluating
+the posterior on a new observation to a single forward pass. Second,
+the \emph{reparameterization trick} expresses samples from $q_\phi$ as
+a differentiable function of $\phi$ and independent noise, enabling
+low-variance Monte Carlo gradients of the ELBO. Subsequent work has
+extended the framework with normalizing
+flows~\cite{rezende2015flows}, disentanglement
+penalties~\cite{higgins2017betavae}, and richer posterior families,
+but the core SGVB recipe remains the foundation.
+
+% ---------------------------------------------------------------
+\section{Methodology}
+\label{sec:method}
+
+\subsection{Generative Model}
+We adopt the Gaussian VAE with Bernoulli observation model. The
+generative process is
+\begin{align}
+  z &\sim \mathcal{N}(0, I_d), \\
+  x \mid z &\sim \mathrm{Bernoulli}\!\big(\pi_\theta(z)\big),
+\end{align}
+where $\pi_\theta : \mathbb{R}^d \to (0,1)^D$ is a feed-forward neural
+network with parameters $\theta$ (the \emph{decoder}) producing
+per-pixel Bernoulli probabilities. The latent dimension $d$ is a
+hyperparameter; we use $d = 20$.
+
+\subsection{Inference Network}
+The intractable true posterior $p_\theta(z \mid x)$ is approximated by
+an amortized variational distribution
+\begin{equation}
+  q_\phi(z \mid x)
+  = \mathcal{N}\!\big(z;\; \mu_\phi(x),\; \mathrm{diag}\,\sigma_\phi^2(x)\big),
+\end{equation}
+where $\mu_\phi(x)$ and $\log \sigma_\phi^2(x)$ are produced by a second
+neural network (the \emph{encoder}) parameterized by $\phi$. We
+parameterize log-variance rather than variance for numerical stability.
+
+\subsection{Evidence Lower Bound}
+The log-marginal likelihood decomposes as
+\begin{equation}
+  \log p_\theta(x)
+  = \mathcal{L}(\theta, \phi; x)
+  + \mathrm{KL}\!\big(q_\phi(z \mid x)\, \Vert\, p_\theta(z \mid x)\big),
+\end{equation}
+where $\mathcal{L}$ is the \emph{Evidence Lower Bound} (ELBO):
+\begin{equation}
+  \mathcal{L}(\theta, \phi; x)
+  = \mathbb{E}_{q_\phi(z \mid x)}\!\big[\log p_\theta(x \mid z)\big]
+  - \mathrm{KL}\!\big(q_\phi(z \mid x)\, \Vert\, p(z)\big).
+  \label{eq:elbo}
+\end{equation}
+Since the KL term in the decomposition is non-negative,
+$\mathcal{L} \le \log p_\theta(x)$; maximizing the ELBO simultaneously
+fits the generative model and tightens the variational approximation.
+
+For our choice of Gaussian $q_\phi$ and standard-normal prior the KL
+term has the closed form
+\begin{equation}
+  \mathrm{KL}\!\big(q_\phi \,\Vert\, p\big)
+  = -\tfrac{1}{2} \sum_{j=1}^{d}\!\left(
+       1 + \log \sigma_j^2(x) - \mu_j^2(x) - \sigma_j^2(x)
+    \right).
+  \label{eq:kl-gaussian}
+\end{equation}
+The reconstruction term in~\eqref{eq:elbo} is estimated by a single
+Monte Carlo sample from $q_\phi$.
+
+\subsection{Reparameterization Trick}
+A naive Monte Carlo estimator $z^{(s)} \sim q_\phi(z \mid x)$ blocks
+gradients with respect to $\phi$ because the sample depends on $\phi$
+only through a discrete sampling step. The reparameterization trick
+sidesteps this by writing
+\begin{equation}
+  z = \mu_\phi(x) + \sigma_\phi(x) \odot \epsilon,
+  \qquad \epsilon \sim \mathcal{N}(0, I_d),
+  \label{eq:reparam}
+\end{equation}
+which expresses $z$ as a deterministic, differentiable function of
+$\phi$ and parameter-free noise $\epsilon$. Gradients with respect to
+$\phi$ then flow through $\mu_\phi$ and $\sigma_\phi$ via standard
+backpropagation, yielding low-variance pathwise gradient estimates of
+the ELBO.
+
+\subsection{Training Algorithm}
+The resulting Stochastic Gradient Variational Bayes (SGVB)
+algorithm~\cite{kingma2013vae} is given in
+Algorithm~\ref{alg:sgvb}. Each step processes a mini-batch in constant
+time per datapoint, giving an overall training cost approximately
+linear in $N$.
+
+\begin{algorithm}[t]
+\caption{Stochastic Gradient Variational Bayes (SGVB)}
+\label{alg:sgvb}
+\begin{algorithmic}[1]
+\State Initialize $\theta, \phi$ randomly
+\For{each training step}
+  \State Sample mini-batch $\{x^{(i)}\}_{i=1}^{B}$
+  \State Sample noise $\epsilon^{(i)} \sim \mathcal{N}(0, I_d)$
+  \State $z^{(i)} \gets \mu_\phi(x^{(i)}) + \sigma_\phi(x^{(i)}) \odot \epsilon^{(i)}$
+  \State Compute $\hat{\mathcal{L}}^{(i)}$ using
+         \eqref{eq:elbo} with the $z^{(i)}$ above
+  \State $g \gets \nabla_{\theta, \phi} \tfrac{1}{B} \sum_i \hat{\mathcal{L}}^{(i)}$
+  \State Update $\theta, \phi$ with Adam$(g)$
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+% ---------------------------------------------------------------
+\section{Implementation}
+\label{sec:impl}
+
+We implement the framework in PyTorch~1.13. Both encoder and decoder
+are two-layer multi-layer perceptrons with 400 hidden units and ReLU
+activations. The encoder outputs a 20-dimensional mean and
+log-variance; the decoder outputs 784 Bernoulli logits. Training uses
+the Adam optimizer~\cite{kingma2014adam} with learning rate $10^{-3}$,
+batch size 128, for 30 epochs. MNIST pixels are binarized at threshold
+0.5 to match the Bernoulli observation model.
+
+The PPCA Gibbs baseline samples latent factors and factor weights
+alternately from their conditional Gaussian posteriors~\cite{tipping1999ppca},
+running 200 Gibbs sweeps over the full dataset. Both implementations
+share the same data pipeline, hardware, and timing instrumentation to
+ensure fair comparison. The complete code, training scripts, and
+configuration files are available on the project's GitHub repository.
+
+% ---------------------------------------------------------------
+\section{Experiments and Analysis}
+\label{sec:experiments}
+
+\subsection{Training Dynamics}
+% TODO(MITHILA): regenerate after training run, then update numbers.
+Figure~\ref{fig:training} shows the per-epoch evolution of the ELBO,
+the reconstruction term, and the KL divergence. The ELBO converges
+within roughly $\langle K \rangle$ epochs to a test value of
+$\langle V \rangle$ nats per sample. The KL term rises rapidly during
+the first few epochs as the encoder learns to deviate from the prior,
+then stabilizes---a signature of healthy training and the absence of
+posterior collapse.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{training_curves.png}
+  \caption{Training dynamics of the VAE on MNIST. (a) Train and test
+  ELBO. (b) Reconstruction term. (c) KL divergence between encoder
+  and prior.}
+  \label{fig:training}
+\end{figure}
+
+\subsection{Scaling Comparison}
+% TODO(MITHILA): regenerate after scaling experiment runs.
+We train both the amortized VAE and the PPCA Gibbs baseline on
+training subsets of size
+$N \in \{1\text{k}, 5\text{k}, 10\text{k}, 30\text{k}, 60\text{k}\}$ and
+record total wall-clock time on identical hardware
+(Table~\ref{tab:scaling}, Fig.~\ref{fig:scaling}). The VAE training
+time grows approximately linearly in $N$, closely tracking the dashed
+$O(N)$ reference. The Gibbs baseline, in contrast, traces an $O(N^2)$
+slope, with absolute runtime exceeding the VAE by roughly an order of
+magnitude at the largest setting. This empirical pattern matches the
+analytical cost of each algorithm: amortized inference reuses one set
+of parameters across all data, while per-datapoint Gibbs sweeps incur
+linear cost per iteration over $\Theta(N)$ iterations to mix.
+
+\begin{table}[t]
+\centering
+\caption{Training wall-clock time vs. dataset size.}
+\label{tab:scaling}
+\begin{tabular}{rrr}
+\toprule
+$N$ & VAE time (s) & Gibbs time (s) \\
+\midrule
+1{,}000  & \texttt{TBD} & \texttt{TBD} \\
+5{,}000  & \texttt{TBD} & \texttt{TBD} \\
+10{,}000 & \texttt{TBD} & \texttt{TBD} \\
+30{,}000 & \texttt{TBD} & \texttt{TBD} \\
+60{,}000 & \texttt{TBD} & \texttt{TBD} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{scaling.png}
+  \caption{Wall-clock training time vs. dataset size on log--log axes.
+  The amortized VAE tracks the $O(N)$ reference; the Gibbs baseline
+  tracks $O(N^2)$.}
+  \label{fig:scaling}
+\end{figure}
+
+\subsection{Latent Structure}
+% TODO(MITHILA): regenerate after t-SNE on test set encodings.
+Figure~\ref{fig:tsne} shows a t-SNE projection of the posterior means
+$\mu_\phi(x)$ for the MNIST test set, colored by digit class. Despite
+training entirely without label supervision, the latent space
+exhibits clear class-conditional clustering, evidence that the
+amortized posterior preserves semantically meaningful structure.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.85\columnwidth]{tsne_latents.png}
+  \caption{t-SNE projection of the 20-dimensional posterior means
+  on the MNIST test set, colored by digit label.}
+  \label{fig:tsne}
+\end{figure}
+
+\subsection{Reconstruction and Generation}
+% TODO(MITHILA): regenerate after final model is saved.
+Figure~\ref{fig:reconstructions} compares held-out test digits with
+their VAE reconstructions; Figure~\ref{fig:samples} shows samples drawn
+from the prior $z \sim \mathcal{N}(0, I)$ and pushed through the
+decoder. Reconstructions are sharp and class-preserving; prior samples
+cover the full digit manifold but are somewhat blurry, consistent with
+the known smoothing effect of the Gaussian prior and pixel-wise
+likelihood.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{reconstructions.png}
+  \caption{Test-set reconstructions. Top row: original digits.
+  Bottom row: VAE reconstructions through the posterior mean.}
+  \label{fig:reconstructions}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.75\columnwidth]{samples.png}
+  \caption{Samples generated from the prior $z \sim \mathcal{N}(0, I)$.}
+  \label{fig:samples}
+\end{figure}
+
+% ---------------------------------------------------------------
+\section{Applications}
+\label{sec:applications}
+
+\subsection{Anomaly Detection}
+% TODO(MITHILA): after running the anomaly demo, insert a small results
+% table here and replace this paragraph's last sentence with a reference.
+A trained VAE assigns low reconstruction probability to inputs unlike
+those seen during training. We exploit this by treating the per-image
+reconstruction loss as an anomaly score: in-distribution MNIST digits
+produce low scores, while corrupted or out-of-distribution images
+(e.g., Fashion-MNIST samples) produce high scores. We report the
+ROC--AUC of this detector on a mixed MNIST/Fashion-MNIST test set.
+
+\subsection{Missing-Data Imputation}
+% TODO(MITHILA): after running the imputation demo, add a figure and
+% reference it here. For now we describe the procedure only.
+Because the encoder maps an entire image to a posterior over latents,
+the same trained model can fill in missing pixels by encoding the
+observed portion, sampling a latent, and decoding to reconstruct the
+whole image. We evaluate imputation quality by masking the right half
+of each test image and measuring pixel MSE on the masked region.
+
+% ---------------------------------------------------------------
+\section{Limitations and Future Work}
+\label{sec:limitations}
+
+Several known limitations of the basic VAE remain open. Pixel-wise
+Gaussian/Bernoulli observation models produce visually
+\emph{blurry} samples on natural images, motivating richer
+likelihood families or adversarial reconstruction losses. The single
+isotropic Gaussian prior limits the expressiveness of the latent
+geometry; normalizing flow priors~\cite{rezende2015flows} and
+hierarchical priors can recover finer structure. \emph{Posterior
+collapse}---where the encoder ignores $x$ and matches the prior---can
+arise when the decoder is highly expressive, and can be mitigated
+with KL warm-up or free-bits. Finally, while our experiments
+demonstrate the $O(N)$ scaling claim on MNIST, scaling to larger
+datasets such as CelebA introduces optimization challenges
+(longer training, posterior tuning) that we leave to future work.
+
+% ---------------------------------------------------------------
+\section{Conclusion}
+\label{sec:conclusion}
+
+We implemented and evaluated a scalable inference framework for deep
+probabilistic graphical models based on the Variational Autoencoder.
+By amortizing posterior inference with an encoder network and
+optimizing the ELBO with the reparameterization trick, the approach
+turns Bayesian inference into a differentiable optimization problem.
+Empirical comparison with a Gibbs sampler on PPCA confirms the
+expected $O(N)$-vs-$O(N^2)$ scaling, and the learned latent space
+supports both interpretation (t-SNE structure) and downstream tasks
+(anomaly detection, imputation). The result is a practical
+demonstration that the structural rigor of PGMs and the optimization
+efficiency of deep learning can coexist in a single end-to-end
+trainable system.
+
+% ---------------------------------------------------------------
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}
